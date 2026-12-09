@@ -2,14 +2,17 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::Arc;
+use crate::operation::{current_operation, with_operation};
 use tokio::sync::{mpsc, Mutex};
+
+type Scoped<T> = (Option<String>, T);
 
 pub struct Emitter<T, U>
 where
     T: Clone + Send + 'static,
     U: Eq + Hash + Clone + Send + 'static,
 {
-    events: Arc<Mutex<HashMap<U, mpsc::Sender<T>>>>,
+    events: Arc<Mutex<HashMap<U, mpsc::Sender<Scoped<T>>>>>,
 }
 
 impl<T, U> Emitter<T, U>
@@ -45,7 +48,7 @@ where
         }
     }
 
-    async fn on(&self, event: U) -> mpsc::Receiver<T> {
+    async fn on(&self, event: U) -> mpsc::Receiver<Scoped<T>> {
         let mut events = self.events.lock().await;
         let (tx, rx) = mpsc::channel(100); // Buffer size of 100, adjust as needed
         events.entry(event).or_insert(tx);
@@ -59,8 +62,11 @@ where
     {
         let mut rx = self.on(event).await;
         tokio::spawn(async move {
-            while let Some(data) = rx.recv().await {
-                handler(data).await;
+            while let Some((operation_id, data)) = rx.recv().await {
+                let task = tokio::spawn(with_operation(operation_id, handler(data)));
+                if let Err(error) = task.await {
+                    tracing::error!("event handler terminated abnormally: {:?}", error);
+                }
             }
         });
     }
@@ -68,7 +74,7 @@ where
     pub(crate) async fn emit(&self, event: U, data: T) {
         let events = self.events.lock().await;
         if let Some(sender) = events.get(&event) {
-            let _ = sender.send(data).await;
+            let _ = sender.send((current_operation(), data)).await;
         }
     }
 }
@@ -302,5 +308,83 @@ mod test_emitter {
             .await;
 
         // If we reached this point without panicking, the test passes
+    }
+
+    #[tokio::test]
+    async fn panicking_handler_does_not_stop_later_messages() {
+        let emitter = Emitter::<EventHandler, MicroserviceEvent>::new();
+        let processed = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(Notify::new());
+
+        let processed_clone = processed.clone();
+        let done_clone = done.clone();
+        emitter
+            .on_with_async_handler(MicroserviceEvent::AuthDeletedUser, move |handler| {
+                let processed = processed_clone.clone();
+                let done = done_clone.clone();
+                async move {
+                    if handler.payload == "boom" {
+                        panic!("handler failure");
+                    }
+                    processed.fetch_add(1, Ordering::SeqCst);
+                    done.notify_one();
+                }
+            })
+            .await;
+
+        emitter
+            .emit(
+                MicroserviceEvent::AuthDeletedUser,
+                EventHandler { payload: "boom".to_string() },
+            )
+            .await;
+        emitter
+            .emit(
+                MicroserviceEvent::AuthDeletedUser,
+                EventHandler { payload: "ok".to_string() },
+            )
+            .await;
+
+        timeout(Duration::from_secs(2), done.notified())
+            .await
+            .expect("second message was never processed");
+        assert_eq!(processed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn operation_is_readable_inside_handler_task() {
+        use crate::operation::{current_operation, with_operation};
+        use std::sync::Mutex as StdMutex;
+
+        let emitter = Emitter::<EventHandler, MicroserviceEvent>::new();
+        let seen: Arc<StdMutex<Vec<Option<String>>>> = Arc::new(StdMutex::new(Vec::new()));
+        let done = Arc::new(Notify::new());
+
+        let seen_clone = seen.clone();
+        let done_clone = done.clone();
+        emitter
+            .on_with_async_handler(MicroserviceEvent::AuthDeletedUser, move |_| {
+                let seen = seen_clone.clone();
+                let done = done_clone.clone();
+                async move {
+                    seen.lock().unwrap().push(current_operation());
+                    done.notify_one();
+                }
+            })
+            .await;
+
+        with_operation(
+            Some("op-42".to_string()),
+            emitter.emit(
+                MicroserviceEvent::AuthDeletedUser,
+                EventHandler { payload: "x".to_string() },
+            ),
+        )
+        .await;
+
+        timeout(Duration::from_secs(2), done.notified())
+            .await
+            .expect("handler never ran");
+        assert_eq!(seen.lock().unwrap().as_slice(), &[Some("op-42".to_string())]);
     }
 }
