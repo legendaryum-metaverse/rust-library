@@ -197,6 +197,8 @@ pub struct AuthNewUserPayload {
     pub email: String,
     pub username: String,
     pub userlastname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 impl PayloadEvent for AuthNewUserPayload {
@@ -1037,7 +1039,7 @@ pub struct LegendEventsNewEventCreatedPayload {
     pub start_date: String,
     pub end_date: String,
     pub max_players: Option<i32>,
-    pub ticket_price_usd: Option<f32>,
+    pub ticket_price_usd: Option<f64>,
     pub is_free_tournament: bool,
     /// Optional notification config (JSON) to enrich email templates
     pub notification_config: Option<NotificationConfig>,
@@ -1087,7 +1089,7 @@ pub struct LegendEventsPlayerRegisteredPayload {
     pub event_id: i32,
     pub user_id: String,
     pub payment_id: Option<String>,
-    pub amount_paid: Option<f32>,
+    pub amount_paid: Option<f64>,
     pub is_free: bool,
     pub registered_at: String,
 }
@@ -1301,6 +1303,29 @@ impl PayloadEvent for AuditPublishedPayload {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auth_new_user_created_at_is_optional() {
+        let legacy: AuthNewUserPayload =
+            serde_json::from_str(r#"{"id":"1","email":"a@b.c","username":"u","userlastname":"l"}"#)
+                .unwrap();
+        assert_eq!(legacy.created_at, None);
+        let serialized = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized.contains("createdAt"));
+        let dated: AuthNewUserPayload =
+            serde_json::from_str(r#"{"id":"1","email":"a","username":"u","userlastname":"l","createdAt":"2026-12-09T10:00:00Z"}"#)
+                .unwrap();
+        assert_eq!(dated.created_at.as_deref(), Some("2026-12-09T10:00:00Z"));
+    }
+
+    #[test]
+    fn player_registered_amount_keeps_double_precision() {
+        let payload: LegendEventsPlayerRegisteredPayload = serde_json::from_str(
+            r#"{"eventId":1,"userId":"u","amountPaid":19.99,"isFree":false,"registeredAt":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(payload.amount_paid, Some(19.99_f64));
+    }
+
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
